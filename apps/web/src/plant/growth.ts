@@ -34,8 +34,8 @@ export function evaluateGrowth(elapsedSec: number, durationSec: number): GrowthS
   return {
     t,
     stem: smoothstep(0.0, 0.2, t),
-    branches: smoothstep(0.14, 0.5, t),
-    leaves: smoothstep(0.42, 0.74, t),
+    branches: clamp01((t - 0.2) / 0.3),
+    leaves: smoothstep(0.5, 0.78, t),
     flowers: smoothstep(0.66, 0.98, t),
   };
 }
@@ -43,8 +43,19 @@ export function evaluateGrowth(elapsedSec: number, durationSec: number): GrowthS
 /** Branch depth visibility: trunk first, tips later — with length-like ease. */
 export function branchReveal(depth: number, maxDepth: number, stages: GrowthStages): number {
   if (depth <= 0) return stages.stem;
-  const tip = depth / Math.max(1, maxDepth);
-  const raw = stages.branches * (1.2 - tip * 0.65);
-  const e = clamp01(raw);
-  return e * e * (3 - 2 * e);
+  // A child starts at the tip of its parent. That tip must be in place first.
+  const progress = stages.branches * Math.max(1, maxDepth) - (depth - 1);
+  return smoothstep(0, 1, progress);
+}
+
+/** Earlier SQLite dates had UTC values but no zone suffix. */
+export function plantTimestamp(iso: string): number {
+  const zoned = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(iso);
+  return Date.parse(zoned ? iso : iso + "Z");
+}
+
+export function ageSeconds(createdAt: string, now = Date.now()): number {
+  const t = plantTimestamp(createdAt);
+  if (Number.isNaN(t)) return Number.POSITIVE_INFINITY;
+  return Math.max(0, (now - t) / 1000);
 }

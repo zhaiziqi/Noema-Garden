@@ -20,7 +20,7 @@ import { ProceduralPlantView } from "../plant/ProceduralPlantView";
 import { useGrowthClock } from "../plant/useGrowthClock";
 import { INPUT_SIZE } from "./neuralScorer";
 
-export const RIG_VERSION = "portrait-1";
+export const RIG_VERSION = "portrait-2";
 
 /** Frames to let instanced matrices and branch scales settle before reading. */
 const WARMUP_FRAMES = 4;

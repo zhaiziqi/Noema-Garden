@@ -1,4 +1,4 @@
-import { useEffect, useRef, type MutableRefObject } from "react";
+import { useLayoutEffect, useRef, type MutableRefObject } from "react";
 import { growthDuration } from "./growth";
 
 export type GrowthClock = {
@@ -31,7 +31,7 @@ export function useGrowthClock(
     generation: 0,
   });
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const duration = growthDuration(growthSpeed);
     let elapsedMs: number;
     if (startFullyGrown) {

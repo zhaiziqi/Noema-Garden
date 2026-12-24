@@ -1,4 +1,4 @@
-"""Ollama embeddings for semantic garden layout."""
+"""Optional local Ollama vectors. Failed items remain eligible for later retries."""
 
 from __future__ import annotations
 
@@ -6,15 +6,13 @@ import os
 
 import httpx
 
-from app.llm.ollama_client import OLLAMA_BASE
+from app.garden.layout import valid_embedding
+from app.llm.ollama_client import OLLAMA_BASE, is_embed_model
 
-# Prefer Chinese-friendly embed model; override with NOEMA_OLLAMA_EMBED_MODEL.
 PREFERRED_EMBED_MODELS = (
     os.environ.get("NOEMA_OLLAMA_EMBED_MODEL"),
     "bge-m3",
-    "bge-m3:latest",
     "nomic-embed-text",
-    "nomic-embed-text:latest",
     "mxbai-embed-large",
     "all-minilm",
 )
@@ -24,50 +22,63 @@ async def resolve_embed_model(client: httpx.AsyncClient) -> str | None:
     try:
         r = await client.get(f"{OLLAMA_BASE}/api/tags")
         r.raise_for_status()
-        names = {m.get("name", "") for m in r.json().get("models", [])}
+        names = sorted(m.get("name", "") for m in r.json().get("models", []))
         for preferred in PREFERRED_EMBED_MODELS:
             if not preferred:
                 continue
             if preferred in names:
                 return preferred
-            base = preferred.split(":")[0]
             for name in names:
-                if name == preferred or name.startswith(base + ":"):
+                if name.startswith(preferred + ":"):
                     return name
-        # Last resort: any model whose name suggests embedding
-        for name in sorted(names):
-            lower = name.lower()
-            if "embed" in lower or "bge" in lower or "minilm" in lower:
-                return name
-    except Exception:
+        return next((name for name in names if is_embed_model(name)), None)
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
         return None
-    return None
+
+
+async def embed_batch(
+    texts: list[str],
+    client: httpx.AsyncClient,
+    model: str,
+) -> list[list[float] | None]:
+    """One result per input. Never associate a truncated response with the wrong thought."""
+    missing = [None] * len(texts)
+    try:
+        r = await client.post(
+            f"{OLLAMA_BASE}/api/embed",
+            json={"model": model, "input": texts},
+            timeout=30.0,
+        )
+        if r.status_code not in (404, 405):
+            r.raise_for_status()
+            values = r.json().get("embeddings")
+            if isinstance(values, list) and len(values) == len(texts):
+                return [valid_embedding(vec) for vec in values]
+            return missing
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return missing
+
+    # Older Ollama servers only expose the single-prompt endpoint.
+    results = []
+    for text in texts:
+        try:
+            r = await client.post(
+                f"{OLLAMA_BASE}/api/embeddings",
+                json={"model": model, "prompt": text},
+                timeout=30.0,
+            )
+            r.raise_for_status()
+            results.append(valid_embedding(r.json().get("embedding")))
+        except (httpx.HTTPError, ValueError, AttributeError):
+            results.append(None)
+    return results
 
 
 async def embed_text(
-    text: str,
-    client: httpx.AsyncClient,
-    *,
-    model: str | None = None,
+    text: str, client: httpx.AsyncClient, *, model: str | None = None
 ) -> list[float] | None:
-    """Return embedding vector or None on failure."""
     cleaned = text.strip()
     if not cleaned:
         return None
-    try:
-        model = model or await resolve_embed_model(client)
-        if not model:
-            return None
-        r = await client.post(
-            f"{OLLAMA_BASE}/api/embeddings",
-            json={"model": model, "prompt": cleaned},
-            timeout=30.0,
-        )
-        r.raise_for_status()
-        data = r.json()
-        vec = data.get("embedding")
-        if isinstance(vec, list) and vec and all(isinstance(x, (int, float)) for x in vec):
-            return [float(x) for x in vec]
-    except Exception:
-        return None
-    return None
+    model = model or await resolve_embed_model(client)
+    return (await embed_batch([cleaned], client, model))[0] if model else None

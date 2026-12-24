@@ -66,11 +66,21 @@ async def ollama_available(client: httpx.AsyncClient | None = None) -> bool:
             await client.aclose()
 
 
+def is_embed_model(name: str) -> bool:
+    configured = os.environ.get("NOEMA_OLLAMA_EMBED_MODEL")
+    if configured and (name == configured or name.startswith(configured + ":")):
+        return True
+    return any(hint in name.lower() for hint in ("embed", "bge", "minilm"))
+
+
 async def resolve_model(client: httpx.AsyncClient) -> str | None:
     try:
         r = await client.get(f"{OLLAMA_BASE}/api/tags")
         r.raise_for_status()
-        names = {m.get("name", "") for m in r.json().get("models", [])}
+        names = sorted(
+            m["name"] for m in r.json().get("models", [])
+            if m.get("name") and not is_embed_model(m["name"])
+        )
         # Also match without tag precision
         for preferred in PREFERRED_MODELS:
             if not preferred:
@@ -83,7 +93,7 @@ async def resolve_model(client: httpx.AsyncClient) -> str | None:
                     return name
         # Any installed model as last resort
         if names:
-            return sorted(names)[0]
+            return names[0]
     except Exception:
         return None
     return None

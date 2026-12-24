@@ -1,19 +1,17 @@
-"""Semantic garden placement: traits polar + optional embedding PCA map."""
+"""Semantic garden placement: stable trait anchors, optional semantic neighbours."""
 
 from __future__ import annotations
 
 import json
 import math
-from typing import Protocol, Sequence
+from typing import Literal, Protocol, Sequence
 
 from app.genome.mapping import SeededRandom
 
 GARDEN_RADIUS = 15.0
 MIN_DISTANCE = 2.8
 R_INNER = 3.5
-MAX_ATTEMPTS = 120
-EMBED_WEIGHT = 0.65
-TRAITS_WEIGHT = 0.35
+Point = tuple[float, float]
 
 
 class HasTraits(Protocol):
@@ -61,204 +59,149 @@ def _polar_to_xz(angle: float, radius: float) -> tuple[float, float]:
     return (math.cos(angle) * radius, math.sin(angle) * radius)
 
 
+class _GardenSpace:
+    """Keep earlier plants fixed. Search a hexagonal grid only on collision."""
+
+    # A small margin keeps rounded grid neighbours at least MIN_DISTANCE apart.
+    step = MIN_DISTANCE + 0.001
+
+    def __init__(self, occupied: Sequence[Point] = ()) -> None:
+        self.occupied = list(occupied)
+        self.radius = GARDEN_RADIUS
+        self.vacancies = self._open_grid()
+
+    def _fits(self, point: Point) -> bool:
+        return all(_dist(point, p) >= MIN_DISTANCE for p in self.occupied)
+
+    def _open_grid(self) -> list[Point]:
+        dz = self.step * math.sqrt(3) / 2
+        extent = math.ceil(self.radius / dz)
+        vacancies = []
+        for row in range(-extent, extent + 1):
+            for col in range(-extent, extent + 1):
+                x = (col + (row % 2) * 0.5) * self.step
+                point = (round(x, 4), round(row * dz, 4))
+                if R_INNER <= math.hypot(*point) <= self.radius and self._fits(point):
+                    vacancies.append(point)
+        return vacancies
+
+    def place(self, ideal: Point) -> Point:
+        target = (round(ideal[0], 4), round(ideal[1], 4))
+        if not self._fits(target):
+            while not self.vacancies:
+                self.radius += self.step
+                self.vacancies = self._open_grid()
+            target = min(self.vacancies, key=lambda p: _dist(p, ideal))
+        self.occupied.append(target)
+        self.vacancies = [
+            p for p in self.vacancies if _dist(target, p) >= MIN_DISTANCE
+        ]
+        return target
+
+
 def find_open_position(
-    occupied: list[tuple[float, float]],
+    occupied: list[Point],
     seed: int,
     traits: HasTraits,
-) -> tuple[float, float]:
-    """
-    Place a new plant near its trait ideal without moving existing ones.
-    """
-    angle0, radius0 = ideal_polar(traits, seed)
+) -> Point:
+    """Place a new plant near its trait ideal without moving existing ones."""
+    return _GardenSpace(occupied).place(_polar_to_xz(*ideal_polar(traits, seed)))
 
-    if not occupied:
-        x, z = _polar_to_xz(angle0, radius0)
-        return (round(x, 4), round(z, 4))
 
-    rng = SeededRandom(seed ^ 0xA11CE)
-
-    for attempt in range(MAX_ATTEMPTS):
-        ring = (attempt // 8) * 0.55
-        wobble = (attempt % 8) * 0.42 + (rng.next() - 0.5) * 0.25
-        angle = angle0 + wobble
-        radius = max(
-            R_INNER,
-            min(GARDEN_RADIUS, radius0 + ring * (1 if attempt % 2 == 0 else -1)),
-        )
-        if attempt > 40:
-            radius = min(GARDEN_RADIUS, radius0 + (attempt - 40) * 0.22)
-
-        cand = _polar_to_xz(angle, radius)
-        if math.hypot(cand[0], cand[1]) > GARDEN_RADIUS + 0.05:
-            continue
-        if all(_dist(cand, p) >= MIN_DISTANCE for p in occupied):
-            return (round(cand[0], 4), round(cand[1], 4))
-
-    cand = _polar_to_xz(angle0, GARDEN_RADIUS)
-    return (round(cand[0], 4), round(cand[1], 4))
+def valid_embedding(data: object) -> list[float] | None:
+    if not isinstance(data, list) or len(data) < 2:
+        return None
+    if not all(type(v) in (int, float) for v in data):
+        return None
+    try:
+        length = math.hypot(*data)
+    except OverflowError:
+        return None
+    if not math.isfinite(length) or length < 1e-12:
+        return None
+    return [float(v) for v in data]
 
 
 def parse_embedding(raw: str | None) -> list[float] | None:
     if not raw:
         return None
     try:
-        data = json.loads(raw)
-        if isinstance(data, list) and len(data) >= 2 and all(
-            isinstance(x, (int, float)) for x in data
-        ):
-            return [float(x) for x in data]
-    except Exception:
+        return valid_embedding(json.loads(raw))
+    except (TypeError, ValueError):
         return None
-    return None
-
-
-def _dot(a: Sequence[float], b: Sequence[float]) -> float:
-    return sum(x * y for x, y in zip(a, b))
-
-
-def _norm(a: Sequence[float]) -> float:
-    return math.sqrt(max(1e-18, _dot(a, a)))
-
-
-def _power_eig(matrix: list[list[float]], iters: int = 48) -> tuple[float, list[float]]:
-    """Leading eigenpair of symmetric matrix via power iteration."""
-    n = len(matrix)
-    v = [1.0 / math.sqrt(n)] * n
-    for _ in range(iters):
-        w = [sum(matrix[i][j] * v[j] for j in range(n)) for i in range(n)]
-        nw = _norm(w)
-        v = [x / nw for x in w]
-    # Rayleigh quotient
-    Av = [sum(matrix[i][j] * v[j] for j in range(n)) for i in range(n)]
-    lam = _dot(v, Av)
-    return lam, v
-
-
-def _pca_2d(vectors: Sequence[Sequence[float]]) -> list[tuple[float, float]]:
-    """
-    Center + PCA via Gram-matrix eigen (n×n). Pure Python — no numpy.
-    Suitable for small gardens (n typically < 50).
-    """
-    n = len(vectors)
-    if n == 0:
-        return []
-    d = len(vectors[0])
-    means = [sum(vectors[i][j] for i in range(n)) / n for j in range(d)]
-    x = [[vectors[i][j] - means[j] for j in range(d)] for i in range(n)]
-
-    # Gram G = X X^T
-    g = [[_dot(x[i], x[j]) for j in range(n)] for i in range(n)]
-    lam1, u1 = _power_eig(g)
-    # Deflate
-    g2 = [
-        [g[i][j] - lam1 * u1[i] * u1[j] for j in range(n)]
-        for i in range(n)
-    ]
-    lam2, u2 = _power_eig(g2)
-
-    s1 = math.sqrt(max(0.0, lam1))
-    s2 = math.sqrt(max(0.0, lam2))
-    pts = [(u1[i] * s1, u2[i] * s2) for i in range(n)]
-
-    span = max((abs(a) for a, _ in pts), default=0.0)
-    span = max(span, max((abs(b) for _, b in pts), default=0.0), 1e-8)
-    scale = (GARDEN_RADIUS * 0.72) / span
-    return [(a * scale, b * scale) for a, b in pts]
-
-
-def _separate(positions: list[tuple[float, float]], seeds: list[int]) -> list[tuple[float, float]]:
-    """Push pairs apart until MIN_DISTANCE, clamp to garden disk."""
-    pts = [list(p) for p in positions]
-    n = len(pts)
-    for _ in range(40):
-        moved = False
-        for i in range(n):
-            for j in range(i + 1, n):
-                dx = pts[i][0] - pts[j][0]
-                dz = pts[i][1] - pts[j][1]
-                d = math.hypot(dx, dz)
-                if d < 1e-6:
-                    rng = SeededRandom(seeds[i] ^ seeds[j] ^ 0x51)
-                    ang = rng.next() * math.tau
-                    dx, dz = math.cos(ang), math.sin(ang)
-                    d = 1e-6
-                if d < MIN_DISTANCE:
-                    push = (MIN_DISTANCE - d) * 0.55
-                    nx, nz = dx / d, dz / d
-                    pts[i][0] += nx * push
-                    pts[i][1] += nz * push
-                    pts[j][0] -= nx * push
-                    pts[j][1] -= nz * push
-                    moved = True
-        for i in range(n):
-            r = math.hypot(pts[i][0], pts[i][1])
-            if r > GARDEN_RADIUS:
-                s = GARDEN_RADIUS / r
-                pts[i][0] *= s
-                pts[i][1] *= s
-            elif r < R_INNER * 0.85 and r > 1e-6:
-                s = (R_INNER * 0.85) / r
-                pts[i][0] *= s
-                pts[i][1] *= s
-        if not moved:
-            break
-    return [(round(p[0], 4), round(p[1], 4)) for p in pts]
-
-
-def layout_garden(
-    items: Sequence[tuple[int, HasTraits, list[float] | None]],
-) -> list[tuple[float, float]]:
-    """
-    Lay out all plants.
-
-    items: (seed, traits, embedding_or_none) in creation order.
-    Uses embedding PCA when enough vectors exist; else traits polar placement.
-    """
-    n = len(items)
-    if n == 0:
-        return []
-
-    embeddings = [emb for _, _, emb in items]
-    usable = [e for e in embeddings if e is not None]
-    dim_ok = (
-        len(usable) >= 3
-        and len(usable) == n
-        and len({len(e) for e in usable if e is not None}) == 1
-    )
-
-    if not dim_ok:
-        occupied: list[tuple[float, float]] = []
-        out: list[tuple[float, float]] = []
-        for seed, traits, _ in items:
-            pos = find_open_position(occupied, seed, traits)
-            occupied.append(pos)
-            out.append(pos)
-        return out
-
-    assert all(e is not None for e in embeddings)
-    pca_pts = _pca_2d(embeddings)  # type: ignore[arg-type]
-
-    blended: list[tuple[float, float]] = []
-    seeds: list[int] = []
-    for i, (seed, traits, _) in enumerate(items):
-        seeds.append(seed)
-        angle, radius = ideal_polar(traits, seed)
-        tx, tz = _polar_to_xz(angle, radius)
-        ex, ez = pca_pts[i]
-        hope = _clamp01(traits.hope)
-        er = math.hypot(ex, ez)
-        if er > 1e-6:
-            # Keep PCA direction; calm/low-hope drift outward slightly
-            scale = min(GARDEN_RADIUS, max(R_INNER, er * (0.85 + (1.0 - hope) * 0.25))) / er
-            ex, ez = ex * scale, ez * scale
-        x = EMBED_WEIGHT * ex + TRAITS_WEIGHT * tx
-        z = EMBED_WEIGHT * ez + TRAITS_WEIGHT * tz
-        blended.append((x, z))
-
-    return _separate(blended, seeds)
 
 
 def dump_embedding(vec: list[float] | None) -> str | None:
-    if not vec:
-        return None
-    return json.dumps(vec)
+    data = valid_embedding(vec)
+    return json.dumps(data) if data else None
+
+
+Item = tuple[int, HasTraits, list[float] | None]
+LayoutMode = Literal["traits", "semantic"]
+
+
+def _near_neighbour(
+    angle: float,
+    radius: float,
+    unit: list[float],
+    group: list[tuple[int, list[float], Point]],
+) -> Point:
+    similarity, (x, z) = max(
+        (
+            (sum(a * b for a, b in zip(unit, vec)), anchor)
+            for _, vec, anchor in group
+        ),
+        key=lambda pair: pair[0],
+    )
+    # Compress small cosine distances so paraphrases stay within a few steps
+    # of each other even at the rim. Traits choose the side and bias the radius.
+    similarity = _clamp01(similarity)
+    near_angle = math.atan2(z, x)
+    side = math.sin(angle - near_angle)
+    gap = math.pi * (1 - similarity) ** 2
+    angle = near_angle + math.copysign(gap, side)
+    radius += similarity * (math.hypot(x, z) - radius)
+    return _polar_to_xz(angle, radius)
+
+
+def layout_with_modes(
+    items: Sequence[Item],
+    models: Sequence[str | None],
+    *,
+    fixed: Sequence[Point] = (),
+) -> list[tuple[Point, LayoutMode]]:
+    """Place only the suffix after fixed. Explicit rearrangement starts empty.
+
+    The oldest member anchors each compatible group. Missing or incompatible
+    vectors follow their own traits without disabling the remaining groups.
+    """
+    space = _GardenSpace(fixed)
+    groups: dict[tuple[str | None, int], list[tuple[int, list[float], Point]]] = {}
+    result: list[tuple[Point, LayoutMode]] = []
+
+    for i, ((seed, traits, raw), model) in enumerate(zip(items, models, strict=True)):
+        vector = valid_embedding(raw)
+        length = math.hypot(*vector) if vector else 0
+        unit = [v / length for v in vector] if vector else []
+        group = groups.setdefault((model, len(unit)), []) if unit else []
+        if i < len(fixed):
+            point = fixed[i]
+        else:
+            angle, radius = ideal_polar(traits, seed)
+            target = (
+                _near_neighbour(angle, radius, unit, group)
+                if group else _polar_to_xz(angle, radius)
+            )
+            point = space.place(target)
+        if len(group) == 1:
+            first = group[0][0]
+            result[first] = (result[first][0], "semantic")
+        result.append((point, "semantic" if group else "traits"))
+        if unit:
+            group.append((i, unit, point))
+    return result
+
+
+def layout_garden(items: Sequence[Item]) -> list[Point]:
+    """Lay out vectors from one embedding model, preserving creation order."""
+    return [point for point, _ in layout_with_modes(items, [None] * len(items))]

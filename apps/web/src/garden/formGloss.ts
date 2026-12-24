@@ -73,7 +73,7 @@ export function interpretationLabel(
     return { kind: "interpreted", text: "Interpreted" };
   }
   if (source === "fallback") {
-    return { kind: "default", text: "Default traits — meaning not read" };
+    return { kind: "default", text: "Default emotional traits" };
   }
   return { kind: "unknown", text: "Origin unknown" };
 }

@@ -22,10 +22,12 @@ import {
 import { fetchLlmStatus } from "../api/client";
 import { PortraitRig } from "../aesthetic/PortraitRig";
 import { useNeuralScoring } from "../aesthetic/useNeuralScoring";
+import { gardenRadius, layoutLabel } from "../garden/layout";
+import { plantTimestamp } from "../plant/growth";
 import { useGardenStore } from "../store/gardenStore";
 
 function formatPlantDate(iso: string): string {
-  const date = new Date(iso);
+  const date = new Date(plantTimestamp(iso));
   if (Number.isNaN(date.getTime())) return iso;
   return date.toLocaleDateString("zh-CN", {
     year: "numeric",
@@ -43,10 +45,12 @@ function CameraRig({
   targetX,
   targetY,
   targetZ,
+  radius,
 }: {
   targetX: number;
   targetY: number;
   targetZ: number;
+  radius: number;
 }) {
   const controlsRef = useRef<OrbitHandle | null>(null);
   const desired = useRef(new Vector3(targetX, targetY, targetZ));
@@ -73,7 +77,7 @@ function CameraRig({
       minPolarAngle={0.25}
       maxPolarAngle={1.4}
       minDistance={4}
-      maxDistance={36}
+      maxDistance={radius * 2.5}
       target={[targetX, targetY, targetZ]}
     />
   );
@@ -118,7 +122,8 @@ export function HomePage() {
     return { x: 0, y: 1.1, z: 0 };
   }, [selected]);
 
-  const camDist = 14 + Math.min(10, plants.length * 0.45);
+  const radius = gardenRadius(plants);
+  const camDist = (14 + Math.min(10, plants.length * 0.45)) * (radius / 18);
 
   useEffect(() => {
     void loadGarden();
@@ -136,9 +141,9 @@ export function HomePage() {
       if (status.ollama === "ok" && status.model) {
         setLlmLabel(`LLM · ${status.model}`);
       } else if (status.ollama === "ok") {
-        setLlmLabel("LLM online · no model");
+        setLlmLabel("LLM online · no chat model");
       } else {
-        setLlmLabel("LLM offline · meaning unread");
+        setLlmLabel("LLM offline · default traits");
       }
     })();
     return () => {
@@ -221,7 +226,7 @@ export function HomePage() {
               <button
                 type="submit"
                 className="thought-plant-btn"
-                disabled={!thought.trim()}
+                disabled={loading || !thought.trim()}
               >
                 Plant
               </button>
@@ -332,7 +337,7 @@ export function HomePage() {
               <button
                 type="button"
                 className="plant-inspect__remove plant-inspect__remove--confirm"
-                disabled={removing}
+                disabled={loading || removing}
                 onClick={() => {
                   void removePlant(selected.id);
                 }}
@@ -358,7 +363,7 @@ export function HomePage() {
       ) : null}
 
       <p className="garden-legend">
-        意思相近的会靠在一起 · 希望仍偏中心
+        {layoutLabel(plants)}
       </p>
 
       {loading && !hydrated ? <p className="garden-empty">Restoring garden…</p> : null}
@@ -371,15 +376,16 @@ export function HomePage() {
             onClick={() => {
               void rearrangeGarden();
             }}
-            disabled={loading || planting}
+            title="用配置的 Ollama 模型补算缺失或过期的语义向量，再重新排布"
+            disabled={loading || planting || removing}
           >
-            Rearrange
+            {loading ? "Rearranging…" : "Rearrange"}
           </button>
         ) : null}
         <div className="api-status" data-state="ok">
           {plants.length} plant{plants.length === 1 ? "" : "s"}
         </div>
-        {llmLabel.includes("offline") || llmLabel.includes("unread") || llmLabel.includes("no model") ? (
+        {llmLabel.includes("offline") || llmLabel.includes("no chat model") ? (
           <div className="api-status" data-state="error">
             {llmLabel}
           </div>
@@ -395,10 +401,10 @@ export function HomePage() {
 
       <SharpCanvas
         camera={{
-          position: [camDist * 0.9, 5.5, camDist],
+          position: [camDist * 0.9, 5.5 * (radius / 18), camDist],
           fov: 38,
           near: 0.05,
-          far: 200,
+          far: Math.max(200, radius * 6),
         }}
         gl={{ antialias: true, alpha: false, powerPreference: "high-performance" }}
         onPointerMissed={() => selectPlant(null)}
@@ -408,7 +414,7 @@ export function HomePage() {
         }}
       >
         <MuseumScene
-          groundRadius={18}
+          groundRadius={radius}
           onGroundClick={() => selectPlant(null)}
         >
           <GardenBed
@@ -417,7 +423,7 @@ export function HomePage() {
             onSelect={selectPlant}
           />
         </MuseumScene>
-        <CameraRig targetX={lookAt.x} targetY={lookAt.y} targetZ={lookAt.z} />
+        <CameraRig targetX={lookAt.x} targetY={lookAt.y} targetZ={lookAt.z} radius={radius} />
       </SharpCanvas>
 
       <PortraitRig

@@ -21,6 +21,25 @@ ollama pull qwen2.5:3b
 ollama pull qwen3.5:4b
 ```
 
+## Garden layout
+
+The chat model extracts emotional traits. An optional second model places
+similar thoughts near each other. For example, run `ollama pull qwen3-embedding:0.6b-q8_0`
+and set `NOEMA_OLLAMA_EMBED_MODEL=qwen3-embedding:0.6b-q8_0` before starting
+the API. Set `NOEMA_OLLAMA_MODEL` for chat and `NOEMA_OLLAMA_URL` for the
+Ollama host (default `http://127.0.0.1:11434`). `GET /api/llm/status` shows
+the two detected model names.
+
+- A semantic group requires two valid vectors with the same model and dimension.
+  Other plants use emotional traits. The garden legend reports which mode was
+  used, including mixed gardens and older records without layout metadata.
+- Adding a thought preserves all existing positions. A crowded garden expands
+  to keep at least 2.8 units between newly placed plants.
+- **Rearrange** sends thoughts with missing, invalid or outdated vectors to the
+  configured Ollama host, then recomputes all positions. Failed items keep their
+  previous vectors. Click again to retry. Loading the page never triggers this.
+  The API equivalent is `POST /api/plants/relayout?backfill=true`. Omit the
+  query parameter to rearrange using only stored data.
 
 ## Requirements
 
@@ -33,9 +52,10 @@ ollama pull qwen3.5:4b
 npm install
 
 python -m venv .venv
-# Windows
-.\.venv\Scripts\Activate.ps1
-pip install -r apps/api/requirements.txt
+# macOS and Linux
+source .venv/bin/activate
+# On Windows PowerShell use .\.venv\Scripts\Activate.ps1 instead
+python -m pip install -r apps/api/requirements.txt
 ```
 
 ## Run
@@ -43,19 +63,28 @@ pip install -r apps/api/requirements.txt
 Terminal 1 — API:
 
 ```bash
-cd C:\Users\yashuai.wang\Documents\plant_project
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir apps/api --host 127.0.0.1 --port 8000
+python -m uvicorn app.main:app --app-dir apps/api --host 127.0.0.1 --port 8000
 ```
 
 Terminal 2 — Web (ensure Node is on PATH):
 
 ```bash
-cd C:\Users\yashuai.wang\Documents\plant_project
 npm run dev:web
 ```
 
 - Garden home: http://127.0.0.1:5173/
 - Genome Playground: http://127.0.0.1:5173/dev/genome
+
+## Regression checks
+
+From the repository root with the virtual environment active, run the following.
+The tests use an in-memory SQLite database and mocked Ollama responses.
+
+```bash
+(cd apps/api && python -m unittest discover -s tests -v)
+npm test -w @noema/web
+npm run build -w @noema/web
+```
 
 ## Layout
 

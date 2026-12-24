@@ -9,11 +9,13 @@ export type InterpretResponse = {
   model: string | null;
   message: string | null;
   embedding?: number[] | null;
+  embedding_model?: string | null;
 };
 
 export type LlmStatus = {
   ollama: "ok" | "offline";
   base_url: string;
+  embedding_model?: string | null;
   model: string | null;
 };
 
@@ -52,6 +54,7 @@ export type PlantRecord = {
   species: string;
   position: { x: number; z: number };
   created_at: string;
+  layout_mode?: "traits" | "semantic" | null;
   source?: "ollama" | "fallback" | null;
   model?: string | null;
   message?: string | null;
@@ -67,6 +70,7 @@ export type PlantThoughtPayload = {
   source?: "ollama" | "fallback";
   model?: string | null;
   embedding?: number[] | null;
+  embedding_model?: string | null;
   message?: string | null;
 };
 
@@ -124,6 +128,7 @@ export async function plantThought(
           source: payload.source,
           model: payload.model,
           embedding: payload.embedding,
+          embedding_model: payload.embedding_model,
           message: payload.message,
         };
   const response = await fetch("/api/plants", {
@@ -156,7 +161,7 @@ export async function putNeuralScore(
 }
 
 export async function relayoutPlants(): Promise<PlantRecord[]> {
-  const response = await fetch("/api/plants/relayout", { method: "POST" });
+  const response = await fetch("/api/plants/relayout?backfill=true", { method: "POST" });
   if (!response.ok) throw new Error(await readError(response));
   return (await response.json()) as PlantRecord[];
 }

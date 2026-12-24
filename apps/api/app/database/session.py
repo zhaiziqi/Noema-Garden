@@ -33,6 +33,10 @@ def _migrate_plants_columns() -> None:
         statements.append("ALTER TABLE plants ADD COLUMN model VARCHAR(128)")
     if "embedding_json" not in existing:
         statements.append("ALTER TABLE plants ADD COLUMN embedding_json TEXT")
+    if "embedding_model" not in existing:
+        statements.append("ALTER TABLE plants ADD COLUMN embedding_model VARCHAR(128)")
+    if "layout_mode" not in existing:
+        statements.append("ALTER TABLE plants ADD COLUMN layout_mode VARCHAR(16)")
     if "aesthetic_score" not in existing:
         statements.append("ALTER TABLE plants ADD COLUMN aesthetic_score FLOAT")
     if "aesthetic_json" not in existing:

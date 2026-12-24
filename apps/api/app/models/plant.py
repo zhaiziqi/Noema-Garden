@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy import DateTime, Float, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
@@ -21,6 +21,8 @@ class Plant(Base):
     source: Mapped[str | None] = mapped_column(String(32), nullable=True, default=None)
     model: Mapped[str | None] = mapped_column(String(128), nullable=True, default=None)
     embedding_json: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    embedding_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    layout_mode: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # Aesthetic score + facet breakdown; recomputed when the scorer version bumps.
     aesthetic_score: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
     aesthetic_json: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
@@ -31,5 +33,5 @@ class Plant(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
         nullable=False,
-        default=datetime.utcnow,
+        default=lambda: datetime.now(timezone.utc).replace(tzinfo=None),
     )

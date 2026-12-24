@@ -85,6 +85,7 @@ class InterpretResponse(BaseModel):
     model: str | None = None
     message: str | None = None
     embedding: list[float] | None = None
+    embedding_model: str | None = None
 
 
 class PlantPosition(BaseModel):
@@ -134,6 +135,7 @@ class PlantRecord(BaseModel):
     species: str
     position: PlantPosition
     created_at: datetime
+    layout_mode: Literal["traits", "semantic"] | None = None
     source: Literal["ollama", "fallback"] | None = None
     model: str | None = None
     message: str | None = None
@@ -150,4 +152,5 @@ class PlantThoughtRequest(BaseModel):
     source: Literal["ollama", "fallback"] | None = None
     model: str | None = None
     embedding: list[float] | None = None
+    embedding_model: str | None = None
     message: str | None = None

@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import math
+from datetime import timezone
 from typing import Generator, Literal
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.aesthetic.scorer import SCORER_VERSION, score_genome
 from app.database.session import SessionLocal
-from app.garden.layout import dump_embedding, layout_garden, parse_embedding
+from app.garden.embeddings import embed_batch, resolve_embed_model
+from app.garden.layout import dump_embedding, layout_with_modes, parse_embedding
 from app.garden.species import species_name
 from app.llm.interpreter import interpret_thought
 from app.models.plant import Plant
@@ -60,7 +63,11 @@ def _row_to_record(
         seed=row.seed,
         species=row.species,
         position=PlantPosition(x=row.position_x, z=row.position_z),
-        created_at=row.created_at,
+        # SQLite stores naive UTC, including records created before UTC was explicit.
+        created_at=(
+            row.created_at if row.created_at.tzinfo else row.created_at.replace(tzinfo=timezone.utc)
+        ),
+        layout_mode=row.layout_mode,
         source=_row_source(row),
         model=getattr(row, "model", None),
         message=message,
@@ -152,21 +159,29 @@ def _neural_all(rows: list[Plant]) -> dict[int, NeuralAesthetic]:
     return out
 
 
-def _relayout_all(db: Session) -> list[Plant]:
+def _place_plants(db: Session, new_plant: Plant | None = None) -> None:
     rows = db.query(Plant).order_by(Plant.created_at.asc(), Plant.id.asc()).all()
+    fixed = []
+    if new_plant is not None:
+        # A hole left by deletion or a legacy layout is part of the saved garden.
+        fixed = [(row.position_x, row.position_z) for row in rows]
+        rows.append(new_plant)
+        db.add(new_plant)
     items: list[tuple[int, SemanticTraits, list[float] | None]] = []
     for row in rows:
         traits = SemanticTraits.model_validate_json(row.traits)
         emb = parse_embedding(getattr(row, "embedding_json", None))
         items.append((row.seed, traits, emb))
-    positions = layout_garden(items)
-    for row, (x, z) in zip(rows, positions):
-        row.position_x = x
-        row.position_z = z
+    positions = layout_with_modes(items, [row.embedding_model for row in rows], fixed=fixed)
+    for row, ((x, z), mode) in zip(rows, positions, strict=True):
+        if new_plant is None or row is new_plant:
+            row.position_x = x
+            row.position_z = z
+            row.layout_mode = mode
+        elif row.layout_mode is not None:
+            # A previous singleton may now anchor a semantic group.
+            row.layout_mode = mode
     db.commit()
-    for row in rows:
-        db.refresh(row)
-    return rows
 
 
 @router.get("/plants", response_model=list[PlantRecord])
@@ -180,17 +195,47 @@ def list_plants(db: Session = Depends(get_db)) -> list[PlantRecord]:
 
 
 @router.post("/plants/relayout", response_model=list[PlantRecord])
-def relayout_plants(db: Session = Depends(get_db)) -> list[PlantRecord]:
-    """
-    Recompute positions for all plants (traits polar and/or embedding PCA).
-    """
-    _relayout_all(db)
-    rows, scores = _score_all(db)
-    neural = _neural_all(rows)
-    return [
-        _row_to_record(row, aesthetic=scores.get(row.id), neural=neural.get(row.id))
-        for row in rows
-    ]
+async def relayout_plants(
+    backfill: bool = False,
+    db: Session = Depends(get_db),
+) -> list[PlantRecord]:
+    """Only a manual opt-in can send previously stored thoughts to Ollama."""
+    if backfill:
+        await _backfill_embeddings(db)
+    _place_plants(db)
+    return list_plants(db)
+
+
+async def _backfill_embeddings(db: Session) -> None:
+    async with httpx.AsyncClient(timeout=3.0) as client:
+        model = await resolve_embed_model(client)
+        if not model:
+            return
+
+        # Old arrays have no model identity. Refresh them only on success.
+        rows = db.query(Plant.id, Plant.thought, Plant.embedding_model, Plant.embedding_json).all()
+        pending = [
+            (row.id, row.thought)
+            for row in rows
+            if row.embedding_model != model or parse_embedding(row.embedding_json) is None
+        ]
+        # Do not keep a database transaction open during inference.
+        db.commit()
+        updates = {}
+        for offset in range(0, len(pending), 16):
+            chunk = pending[offset:offset + 16]
+            vectors = await embed_batch([text for _, text in chunk], client, model)
+            for (plant_id, thought), vector in zip(chunk, vectors, strict=True):
+                if vector:
+                    updates[plant_id] = (thought, dump_embedding(vector))
+
+        if updates:
+            for row in db.query(Plant).filter(Plant.id.in_(updates)):
+                thought, raw = updates[row.id]
+                if row.thought == thought:
+                    row.embedding_model = model
+                    row.embedding_json = raw
+            db.flush()  # The following relayout commits vectors and positions together.
 
 
 @router.get("/plants/{plant_id}", response_model=PlantRecord)
@@ -228,7 +273,7 @@ async def plant_thought(
     body: PlantThoughtRequest,
     db: Session = Depends(get_db),
 ) -> PlantRecord:
-    """Interpret a thought (or accept precomputed), place it, persist, relayout."""
+    """Interpret a thought (or accept precomputed), place it around existing plants."""
     thought = body.thought.strip()
     if not thought:
         raise HTTPException(status_code=400, detail="thought is empty")
@@ -250,11 +295,13 @@ async def plant_thought(
             model=body.model,
             message=body.message,
             embedding=body.embedding,
+            embedding_model=body.embedding_model,
         )
     else:
         interpreted = await interpret_thought(thought)
         if body.embedding is not None and interpreted.embedding is None:
             interpreted.embedding = body.embedding
+            interpreted.embedding_model = body.embedding_model
 
     name = species_name(interpreted.seed, interpreted.traits)
     emb_json = dump_embedding(interpreted.embedding)
@@ -271,23 +318,17 @@ async def plant_thought(
         source=interpreted.source,
         model=interpreted.model,
         embedding_json=emb_json,
+        embedding_model=interpreted.embedding_model if emb_json else None,
         aesthetic_score=scored.score,
         aesthetic_json=scored.model_dump_json(exclude={"rank", "total", "percentile"}),
     )
-    db.add(row)
-    db.commit()
-    db.refresh(row)
-
-    # Full-garden meaning map so clusters stay consistent.
-    rows = _relayout_all(db)
-    _, scores = _score_all(db)
-    neural = _neural_all(rows)
-    planted = next((r for r in rows if r.id == row.id), row)
+    _place_plants(db, row)
+    rows, scores = _score_all(db)
     return _row_to_record(
-        planted,
+        row,
         message=interpreted.message,
-        aesthetic=scores.get(planted.id),
-        neural=neural.get(planted.id),
+        aesthetic=scores.get(row.id),
+        neural=_neural_all(rows).get(row.id),
     )
 
 

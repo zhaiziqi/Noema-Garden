@@ -9,7 +9,8 @@ import {
   type NeuralAesthetic,
   type PlantRecord,
 } from "../api/client";
-import { growthDuration } from "../plant/growth";
+import { ageSeconds, growthDuration } from "../plant/growth";
+import { layoutLabel } from "../garden/layout";
 
 export type PlantPhase = "idle" | "reading" | "placing";
 
@@ -42,12 +43,6 @@ type GardenStore = {
 };
 
 let plantAbort: AbortController | null = null;
-
-function ageSeconds(createdAt: string): number {
-  const t = Date.parse(createdAt);
-  if (Number.isNaN(t)) return Number.POSITIVE_INFINITY;
-  return Math.max(0, (Date.now() - t) / 1000);
-}
 
 function normalize(
   record: PlantRecord,
@@ -105,10 +100,11 @@ function mergeGardenRows(
       prev.neural?.score === row.neural?.score &&
       prev.neural?.rank === row.neural?.rank &&
       prev.neural?.total === row.neural?.total;
-    if (samePos && sameRank && sameNeural) return prev;
+    if (samePos && sameRank && sameNeural && prev.layout_mode === row.layout_mode) return prev;
     return {
       ...prev,
       position: row.position,
+      layout_mode: row.layout_mode,
       aesthetic: row.aesthetic,
       neural: row.neural,
     };
@@ -129,20 +125,7 @@ export const useGardenStore = create<GardenStore>((set, get) => ({
   loadGarden: async () => {
     set({ loading: true, error: null });
     try {
-      let rows = await fetchPlants();
-      const flagKey = "noema-semantic-relayout-v2";
-      const needsRelayout =
-        rows.length > 0 &&
-        typeof localStorage !== "undefined" &&
-        localStorage.getItem(flagKey) !== "1";
-      if (needsRelayout) {
-        try {
-          rows = await relayoutPlants();
-          localStorage.setItem(flagKey, "1");
-        } catch {
-          /* keep fetched positions if relayout fails */
-        }
-      }
+      const rows = await fetchPlants();
       set({
         plants: rows.map((row) => normalize(row)),
         loading: false,
@@ -159,7 +142,7 @@ export const useGardenStore = create<GardenStore>((set, get) => ({
 
   plantAThought: async (thought: string) => {
     const text = thought.trim();
-    if (!text || get().planting) return null;
+    if (!text || get().planting || get().loading) return null;
 
     plantAbort?.abort();
     const controller = new AbortController();
@@ -187,14 +170,14 @@ export const useGardenStore = create<GardenStore>((set, get) => ({
           source: interpreted.source,
           model: interpreted.model,
           embedding: interpreted.embedding ?? null,
+          embedding_model: interpreted.embedding_model,
           message: interpreted.message,
         },
         controller.signal,
       );
       if (controller.signal.aborted) return null;
 
-      // Relayout may move neighbors — refresh positions but keep existing plant identity
-      // so we do not rebuild every mesh / restart every growth clock.
+      // Update layout labels and ranks while keeping existing growth clocks.
       let rows: PlantRecord[];
       try {
         rows = await fetchPlants();
@@ -213,7 +196,7 @@ export const useGardenStore = create<GardenStore>((set, get) => ({
         statusLine:
           record.source === "ollama"
             ? `已读懂${record.model ? ` · ${record.model}` : ""} · ${elapsed}s`
-            : `未能读懂含义，已用默认性状 · ${elapsed}s`,
+            : `未提取到情绪，已用默认性状 · ${elapsed}s`,
       });
       requestAnimationFrame(() => {
         set({ plants: merged });
@@ -254,7 +237,7 @@ export const useGardenStore = create<GardenStore>((set, get) => ({
   },
 
   removePlant: async (id: number) => {
-    if (get().removing) return false;
+    if (get().removing || get().loading) return false;
     set({ removing: true, error: null });
     try {
       await deletePlant(id);
@@ -275,20 +258,19 @@ export const useGardenStore = create<GardenStore>((set, get) => ({
   },
 
   rearrangeGarden: async () => {
-    set({ loading: true, error: null });
+    if (get().loading || get().planting || get().removing) return;
+    set({ loading: true, error: null, statusLine: "正在补算语义并重新排布…" });
     try {
       const rows = await relayoutPlants();
-      if (typeof localStorage !== "undefined") {
-        localStorage.setItem("noema-semantic-relayout-v2", "1");
-      }
       set({
         plants: mergeGardenRows(get().plants, rows),
         loading: false,
-        statusLine: "已按意思重新排布",
+        statusLine: `重排完成 · ${layoutLabel(rows)}`,
       });
     } catch (err) {
       set({
         loading: false,
+        statusLine: null,
         error: err instanceof Error ? err.message : "Failed to rearrange garden",
       });
     }
