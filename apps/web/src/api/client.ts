@@ -143,7 +143,11 @@ export async function plantThought(
 
 export async function deletePlant(id: number): Promise<void> {
   const response = await fetch(`/api/plants/${id}`, { method: "DELETE" });
-  if (!response.ok) throw new Error(await readError(response));
+  // Another tab may already have removed this plant.
+  if (response.ok) return;
+  const message = await readError(response);
+  if (response.status === 404 && message === "plant not found") return;
+  throw new Error(message);
 }
 
 export async function putNeuralScore(

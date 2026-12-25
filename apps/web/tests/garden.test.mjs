@@ -14,6 +14,7 @@ const { ageSeconds, growthDuration, evaluateGrowth, branchReveal } =
 const { gardenRadius, layoutLabel } = await vite.ssrLoadModule("/src/garden/layout.ts");
 const { buildBranchGeometry } = await vite.ssrLoadModule("/src/plant/branchGeometry.ts");
 const { generatePlant } = await vite.ssrLoadModule("@noema/plant-engine");
+const { useGardenStore } = await vite.ssrLoadModule("/src/store/gardenStore.ts");
 const { createDefaultGenome } = await vite.ssrLoadModule("@noema/genome");
 
 for (const zone of ["UTC", "Asia/Shanghai"]) {
@@ -85,4 +86,85 @@ test("legend reports actual placement, including mixed and legacy records", () =
   assert.match(layoutLabel([traits, traits]), /按情绪/);
   assert.match(layoutLabel([semantic, semantic]), /^按语义/);
   assert.match(layoutLabel([semantic, semantic, traits]), /混合.*2 株/);
+});
+
+function savedPlant(id, total) {
+  return {
+    id, seed: id, thought: "thought " + id, genome: createDefaultGenome(id),
+    position: { x: id * 3, z: 0 }, created_at: "2026-01-01T00:00:00Z",
+    aesthetic: { score: 70, rank: id, total }, neural: { score: 50, raw: 1, rank: id, total },
+  };
+}
+
+test("a delayed score refresh cannot bring a removed plant back", async (t) => {
+  const original = [savedPlant(1, 2), savedPlant(2, 2)];
+  const survivor = savedPlant(1, 1);
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  let reads = 0;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (options?.method === "DELETE") return Response.json({ status: "deleted" });
+    reads++;
+    if (reads === 2) return pending;
+    return Response.json(reads === 1 ? original : [survivor]);
+  });
+  useGardenStore.setState(useGardenStore.getInitialState(), true);
+  const garden = useGardenStore.getState();
+  await garden.loadGarden();
+  garden.selectPlant(2);
+  const stale = garden.refreshGarden();
+  assert.equal(await garden.removePlant(2), true);
+  release(Response.json(original));
+  await stale;
+  const { plants, selectedId } = useGardenStore.getState();
+  assert.equal(selectedId, null);
+  assert.deepEqual(plants.map((p) => p.id), [1]);
+  assert.equal(plants[0].aesthetic.total, 1);
+  assert.equal(plants[0].neural.total, 1);
+});
+
+test("removing an already deleted plant refreshes the stale tab", async (t) => {
+  let stale = true;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (options?.method === "DELETE") {
+      stale = false;
+      return Response.json({ detail: "plant not found" }, { status: 404 });
+    }
+    return Response.json([savedPlant(stale ? 1 : 2, 1)]);
+  });
+  useGardenStore.setState(useGardenStore.getInitialState(), true);
+  const garden = useGardenStore.getState();
+  await garden.loadGarden();
+  garden.selectPlant(1);
+  assert.equal(await garden.removePlant(1), true);
+  const { plants, selectedId } = useGardenStore.getState();
+  assert.equal(selectedId, null);
+  assert.deepEqual(plants.map((p) => p.id), [2]);
+});
+
+test("a pending save cannot be cancelled or interleaved with a deletion", async (t) => {
+  const plant = savedPlant(1, 1);
+  let accept;
+  const saving = new Promise((resolve) => { accept = resolve; });
+  let started;
+  const placing = new Promise((resolve) => { started = resolve; });
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url === "/api/interpret") return Response.json(plant);
+    if (options?.method === "POST") {
+      started();
+      return saving;
+    }
+    return Response.json([plant]);
+  });
+  useGardenStore.setState(useGardenStore.getInitialState(), true);
+  const garden = useGardenStore.getState();
+  const pending = garden.plantAThought(plant.thought);
+  await placing;
+  garden.cancelPlanting();
+  assert.equal(useGardenStore.getState().plantPhase, "placing");
+  assert.equal(await garden.removePlant(1), false);
+  accept(Response.json(plant));
+  assert.equal((await pending).id, 1);
+  assert.equal(useGardenStore.getState().plantPhase, "idle");
+  assert.equal(useGardenStore.getState().plants.length, 1);
 });

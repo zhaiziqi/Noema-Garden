@@ -5,7 +5,11 @@ import json
 import math
 import random
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Barrier
 from unittest.mock import patch
 
 import httpx
@@ -21,7 +25,7 @@ from app.garden.embeddings import embed_batch
 from app.garden.layout import MIN_DISTANCE, layout_garden, layout_with_modes, parse_embedding
 from app.genome.mapping import thought_to_seed
 from app.models.plant import Plant
-from app.models.schemas import DEFAULT_TRAITS, SemanticTraits
+from app.models.schemas import DEFAULT_TRAITS, InterpretResponse, PlantGenomeV1, SemanticTraits
 
 
 class GardenLayoutTests(unittest.TestCase):
@@ -118,6 +122,44 @@ class GardenApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
 
+    def test_deleted_id_cannot_target_a_new_plant(self):
+        first = self.plant("before")
+        url = f"/plants/{first['id']}"
+        self.assertEqual(self.client.delete(url).status_code, 200)
+        # Reopen the same database with no remaining plants.
+        with patch.object(session, "engine", self.engine):
+            session.init_db()
+        new = self.plant("after")
+        score = self.client.put(f"{url}/neural", json={"raw": 1, "version": "late"})
+        self.assertEqual(score.status_code, 404)
+        self.assertEqual(self.client.delete(url).status_code, 404)
+        self.assertGreater(new["id"], first["id"])
+        self.assertEqual(self.client.get("/plants").json(), [new])
+
+    def test_first_edit_of_legacy_garden_can_delete_highest_id(self):
+        # These records predate persistent ID tracking.
+        with Session(self.engine) as db:
+            db.add(Plant(id=42, thought="legacy"))
+            db.commit()
+        self.assertEqual(self.client.delete("/plants/42").status_code, 200)
+        self.assertGreater(self.plant("new")["id"], 42)
+
+    def test_duplicate_committed_while_model_is_busy_is_rejected(self):
+        async def interpret_with_interleaved_insert(thought):
+            self.plant(thought)
+            return InterpretResponse(
+                thought=thought, traits=DEFAULT_TRAITS, genome=PlantGenomeV1(seed=2),
+                seed=2, source="fallback",
+            )
+
+        with patch.object(plants, "interpret_thought", side_effect=interpret_with_interleaved_insert):
+            late = self.client.post("/plants", json={"thought": "  same thought  "})
+        self.assertEqual(late.status_code, 409)
+        rows = self.client.get("/plants").json()
+        self.assertEqual([(p["thought"], p["seed"]) for p in rows], [("same thought", 1)])
+        self.assertEqual(self.client.delete(f"/plants/{rows[0]['id']}").status_code, 200)
+        self.assertGreater(self.plant("same thought")["id"], rows[0]["id"])
+
     def test_new_plant_keeps_legacy_layout_and_deletion_gaps(self):
         for thought in ("a", "b", "c"):
             self.plant(thought)
@@ -207,3 +249,63 @@ class GardenApiTests(unittest.TestCase):
         self.assertTrue({"embedding_model", "layout_mode"} <= columns)
         with self.engine.connect() as db:
             self.assertEqual(db.execute(text("SELECT embedding_json FROM plants")).scalar(), "[0,1]")
+
+
+
+class ConcurrentGardenTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.engine = create_engine(
+            f"sqlite:///{Path(temp.name) / 'garden.db'}",
+            connect_args={"check_same_thread": False, "timeout": 0.5},
+        )
+        self.addCleanup(self.engine.dispose)
+        session.Base.metadata.create_all(self.engine)
+
+        def db():
+            with Session(self.engine, autoflush=False) as conn:
+                yield conn
+
+        self.web = FastAPI()
+        self.web.include_router(plants.router)
+        self.web.dependency_overrides[plants.get_db] = db
+
+    def test_simultaneous_writers_recheck_text_and_positions(self):
+        # Each request runs with its own event loop and SQLAlchemy session.
+        thoughts = ["same", "same", "b", "c"]
+        ready = Barrier(len(thoughts), timeout=5)
+
+        async def interpret_at_once(thought):
+            ready.wait()
+            return InterpretResponse(
+                thought=thought, traits=DEFAULT_TRAITS, genome=PlantGenomeV1(seed=1),
+                seed=1, source="fallback",
+            )
+
+        def submit(thought):
+            with TestClient(self.web) as client:
+                return client.post("/plants", json={"thought": thought}).status_code
+
+        with patch.object(plants, "interpret_thought", side_effect=interpret_at_once):
+            with ThreadPoolExecutor(max_workers=len(thoughts)) as pool:
+                self.assertEqual(sorted(pool.map(submit, thoughts)), [200, 200, 200, 409])
+
+        with TestClient(self.web) as client:
+            rows = client.get("/plants").json()
+        self.assertCountEqual([r["thought"] for r in rows], ["same", "b", "c"])
+        self.assertEqual(len({r["id"] for r in rows}), 3)
+        points = [tuple(p["position"].values()) for p in rows]
+        for a, b in itertools.combinations(points, 2):
+            self.assertGreaterEqual(math.dist(a, b), MIN_DISTANCE)
+
+    def test_busy_database_reports_retry_and_rolls_back(self):
+        body = {"thought": "x", "traits": {}, "seed": 1, "genome": {"seed": 1}}
+        with TestClient(self.web) as client:
+            with self.engine.connect() as owner:
+                owner.exec_driver_sql("BEGIN IMMEDIATE")
+                response = client.post("/plants", json=body)
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.headers["Retry-After"], "1")
+            self.assertEqual(client.get("/plants").json(), [])
+            self.assertEqual(client.post("/plants", json=body).status_code, 200)

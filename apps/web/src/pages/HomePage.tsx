@@ -218,15 +218,16 @@ export function HomePage() {
               <button
                 type="button"
                 className="thought-cancel-btn"
+                disabled={plantPhase !== "reading"}
                 onClick={() => cancelPlanting()}
               >
-                取消
+                {plantPhase === "reading" ? "取消" : "保存中…"}
               </button>
             ) : (
               <button
                 type="submit"
                 className="thought-plant-btn"
-                disabled={loading || !thought.trim()}
+                disabled={loading || removing || !thought.trim()}
               >
                 Plant
               </button>
@@ -337,7 +338,7 @@ export function HomePage() {
               <button
                 type="button"
                 className="plant-inspect__remove plant-inspect__remove--confirm"
-                disabled={loading || removing}
+                disabled={loading || removing || planting}
                 onClick={() => {
                   void removePlant(selected.id);
                 }}

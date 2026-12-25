@@ -41,6 +41,16 @@ the two detected model names.
   The API equivalent is `POST /api/plants/relayout?backfill=true`. Omit the
   query parameter to rearrange using only stored data.
 
+## Planting in multiple tabs
+
+- You can cancel while the model reads your thought. Once saving begins, let it
+  finish. Simultaneous submissions of the same trimmed thought produce one
+  plant. A busy database returns HTTP 503 so you can retry.
+- Deleting a plant refreshes the remaining ranks. A late deletion or score
+  from another tab cannot affect the next plant. The API tracks the highest
+  plant ID in one extra SQLite row, starting with the existing garden. Older
+  plant records and positions stay intact. Refresh other tabs to see changes.
+
 ## Requirements
 
 - Node.js 20+
@@ -78,7 +88,8 @@ npm run dev:web
 ## Regression checks
 
 From the repository root with the virtual environment active, run the following.
-The tests use an in-memory SQLite database and mocked Ollama responses.
+The tests use isolated in-memory and temporary SQLite databases with mocked
+Ollama responses.
 
 ```bash
 (cd apps/api && python -m unittest discover -s tests -v)

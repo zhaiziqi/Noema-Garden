@@ -123,6 +123,7 @@ export const useGardenStore = create<GardenStore>((set, get) => ({
   hydrated: false,
 
   loadGarden: async () => {
+    if (get().loading || get().planting || get().removing) return;
     set({ loading: true, error: null });
     try {
       const rows = await fetchPlants();
@@ -142,7 +143,7 @@ export const useGardenStore = create<GardenStore>((set, get) => ({
 
   plantAThought: async (thought: string) => {
     const text = thought.trim();
-    if (!text || get().planting || get().loading) return null;
+    if (!text || get().planting || get().loading || get().removing) return null;
 
     plantAbort?.abort();
     const controller = new AbortController();
@@ -188,8 +189,9 @@ export const useGardenStore = create<GardenStore>((set, get) => ({
       const planted = normalize(record, { fresh: true });
       const elapsed = ((performance.now() - started) / 1000).toFixed(1);
       const merged = mergeGardenRows(get().plants, rows, { freshId: record.id });
-      // Unlock UI first; apply garden mesh update on next frame to avoid a long hitch.
+      // Publish the new list before another edit can start.
       set({
+        plants: merged,
         planting: false,
         plantPhase: "idle",
         selectedId: planted.id,
@@ -198,12 +200,10 @@ export const useGardenStore = create<GardenStore>((set, get) => ({
             ? `已读懂${record.model ? ` · ${record.model}` : ""} · ${elapsed}s`
             : `未提取到情绪，已用默认性状 · ${elapsed}s`,
       });
-      requestAnimationFrame(() => {
-        set({ plants: merged });
-      });
       if (plantAbort === controller) plantAbort = null;
       return planted;
     } catch (err) {
+      if (plantAbort !== controller) return null;
       if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
         set({
           planting: false,
@@ -226,6 +226,8 @@ export const useGardenStore = create<GardenStore>((set, get) => ({
   },
 
   cancelPlanting: () => {
+    // An accepted POST can commit even if the client stops listening.
+    if (get().plantPhase !== "reading") return;
     plantAbort?.abort();
     plantAbort = null;
     set({
@@ -237,7 +239,7 @@ export const useGardenStore = create<GardenStore>((set, get) => ({
   },
 
   removePlant: async (id: number) => {
-    if (get().removing || get().loading) return false;
+    if (get().removing || get().loading || get().planting) return false;
     set({ removing: true, error: null });
     try {
       await deletePlant(id);
@@ -247,6 +249,8 @@ export const useGardenStore = create<GardenStore>((set, get) => ({
         removing: false,
         statusLine: null,
       }));
+      // Delete already succeeded. If the rank refresh fails, keep the removal.
+      await get().refreshGarden();
       return true;
     } catch (err) {
       set({
@@ -288,9 +292,17 @@ export const useGardenStore = create<GardenStore>((set, get) => ({
   // Neural normalisation is garden-wide, so ranks only settle once every plant
   // has been scored. Called when the scoring queue drains.
   refreshGarden: async () => {
+    const before = get().plants;
+    if (get().loading || get().planting || get().removing) return;
     try {
       const rows = await fetchPlants();
-      set((state) => ({ plants: mergeGardenRows(state.plants, rows) }));
+      // The list may have changed while an older score refresh was in flight.
+      const current = get();
+      if (current.plants !== before || current.loading || current.planting || current.removing) return;
+      set({
+        plants: mergeGardenRows(before, rows),
+        selectedId: rows.some((p) => p.id === current.selectedId) ? current.selectedId : null,
+      });
     } catch {
       /* keep what we have; scores refresh on the next load */
     }

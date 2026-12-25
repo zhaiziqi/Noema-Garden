@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import math
+import sqlite3
 from datetime import timezone
 from typing import Generator, Literal
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import ValidationError
+from sqlalchemy import func, select
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.aesthetic.scorer import SCORER_VERSION, score_genome
@@ -15,7 +19,7 @@ from app.garden.embeddings import embed_batch, resolve_embed_model
 from app.garden.layout import dump_embedding, layout_with_modes, parse_embedding
 from app.garden.species import species_name
 from app.llm.interpreter import interpret_thought
-from app.models.plant import Plant
+from app.models.plant import Plant, PlantSequence
 from app.models.schemas import (
     AestheticScore,
     InterpretResponse,
@@ -159,8 +163,59 @@ def _neural_all(rows: list[Plant]) -> dict[int, NeuralAesthetic]:
     return out
 
 
-def _place_plants(db: Session, new_plant: Plant | None = None) -> None:
+def _begin_edit(db: Session) -> PlantSequence:
+    """Serialize edits before checking duplicates or reading occupied positions.
+
+    SQLite's first write takes the writer lock. Seed the counter from existing
+    IDs even if the first edit after upgrading removes the last plant.
+    """
+    highest = select(func.coalesce(func.max(Plant.id), 0)).scalar_subquery()
+    stmt = insert(PlantSequence).values(id=1, last_id=highest)
+    try:
+        db.execute(stmt.on_conflict_do_update(
+            index_elements=[PlantSequence.id],
+            set_={"last_id": func.max(PlantSequence.last_id, stmt.excluded.last_id)},
+        ))
+    except OperationalError as exc:
+        code = getattr(exc.orig, "sqlite_errorcode", 0)
+        if code & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
+        db.rollback()
+        raise HTTPException(
+            status_code=503, detail="The garden is busy. Try again.", headers={"Retry-After": "1"},
+        ) from exc
+    return db.get_one(PlantSequence, 1)
+
+
+def _check_duplicate(db: Session, thought: str) -> None:
+    if db.query(Plant.id).filter(Plant.thought == thought).first() is not None:
+        raise HTTPException(
+            status_code=409, detail="This thought is already planted in your garden.",
+        )
+
+
+# Plant ID -> original thought, model, serialised vector.
+EmbeddingUpdates = dict[int, tuple[str, str, str]]
+
+
+def _place_plants(
+    db: Session,
+    new_plant: Plant | None = None,
+    updates: EmbeddingUpdates | None = None,
+) -> None:
+    sequence = _begin_edit(db)
+    if new_plant is not None:
+        _check_duplicate(db, new_plant.thought)
+        sequence.last_id += 1
+        new_plant.id = sequence.last_id
+
     rows = db.query(Plant).order_by(Plant.created_at.asc(), Plant.id.asc()).all()
+    if updates:
+        for row in rows:
+            update = updates.get(row.id)
+            if update and row.thought == update[0]:
+                row.embedding_model, row.embedding_json = update[1], update[2]
+
     fixed = []
     if new_plant is not None:
         # A hole left by deletion or a legacy layout is part of the saved garden.
@@ -200,17 +255,16 @@ async def relayout_plants(
     db: Session = Depends(get_db),
 ) -> list[PlantRecord]:
     """Only a manual opt-in can send previously stored thoughts to Ollama."""
-    if backfill:
-        await _backfill_embeddings(db)
-    _place_plants(db)
+    updates = await _backfill_embeddings(db) if backfill else None
+    _place_plants(db, updates=updates)
     return list_plants(db)
 
 
-async def _backfill_embeddings(db: Session) -> None:
+async def _backfill_embeddings(db: Session) -> EmbeddingUpdates:
     async with httpx.AsyncClient(timeout=3.0) as client:
         model = await resolve_embed_model(client)
         if not model:
-            return
+            return {}
 
         # Old arrays have no model identity. Refresh them only on success.
         rows = db.query(Plant.id, Plant.thought, Plant.embedding_model, Plant.embedding_json).all()
@@ -221,21 +275,15 @@ async def _backfill_embeddings(db: Session) -> None:
         ]
         # Do not keep a database transaction open during inference.
         db.commit()
-        updates = {}
+        updates: EmbeddingUpdates = {}
         for offset in range(0, len(pending), 16):
             chunk = pending[offset:offset + 16]
             vectors = await embed_batch([text for _, text in chunk], client, model)
             for (plant_id, thought), vector in zip(chunk, vectors, strict=True):
-                if vector:
-                    updates[plant_id] = (thought, dump_embedding(vector))
-
-        if updates:
-            for row in db.query(Plant).filter(Plant.id.in_(updates)):
-                thought, raw = updates[row.id]
-                if row.thought == thought:
-                    row.embedding_model = model
-                    row.embedding_json = raw
-            db.flush()  # The following relayout commits vectors and positions together.
+                raw = dump_embedding(vector)
+                if raw:
+                    updates[plant_id] = (thought, model, raw)
+        return updates
 
 
 @router.get("/plants/{plant_id}", response_model=PlantRecord)
@@ -255,6 +303,7 @@ def set_neural_score(
     db: Session = Depends(get_db),
 ) -> PlantRecord:
     """Store a raw CLIP+LAION score computed in the browser."""
+    _begin_edit(db)
     row = db.get(Plant, plant_id)
     if row is None:
         raise HTTPException(status_code=404, detail="plant not found")
@@ -278,13 +327,6 @@ async def plant_thought(
     if not thought:
         raise HTTPException(status_code=400, detail="thought is empty")
 
-    duplicate = db.query(Plant).filter(Plant.thought == thought).first()
-    if duplicate is not None:
-        raise HTTPException(
-            status_code=409,
-            detail="This thought is already planted in your garden.",
-        )
-
     if body.traits is not None and body.genome is not None and body.seed is not None:
         interpreted = InterpretResponse(
             thought=thought,
@@ -298,6 +340,10 @@ async def plant_thought(
             embedding_model=body.embedding_model,
         )
     else:
+        # Avoid expensive inference for a known duplicate. Recheck under the
+        # write lock in _place_plants after the model has returned.
+        _check_duplicate(db, thought)
+        db.commit()
         interpreted = await interpret_thought(thought)
         if body.embedding is not None and interpreted.embedding is None:
             interpreted.embedding = body.embedding
@@ -334,6 +380,7 @@ async def plant_thought(
 
 @router.delete("/plants/{plant_id}")
 def delete_plant(plant_id: int, db: Session = Depends(get_db)) -> dict[str, str]:
+    _begin_edit(db)
     row = db.get(Plant, plant_id)
     if row is None:
         raise HTTPException(status_code=404, detail="plant not found")

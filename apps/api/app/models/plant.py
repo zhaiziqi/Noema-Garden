@@ -6,6 +6,15 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.database.session import Base
 
 
+class PlantSequence(Base):
+    """One persisted high-water mark, including IDs of deleted plants."""
+
+    __tablename__ = "plant_sequence"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    last_id: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class Plant(Base):
     __tablename__ = "plants"
 
