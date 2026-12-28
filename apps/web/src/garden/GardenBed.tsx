@@ -12,12 +12,9 @@ type Props = {
 };
 
 function GardenPlantInstance({ plant, selected, onSelect }: Props) {
-  // Depend on stable identity — not genome object reference (clampGenome always returns new objs).
-  const structure = useMemo(
-    () => generatePlant(plant.genome),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- seed uniquely identifies planted genome
-    [plant.id, plant.genome.seed, plant.genome.archetype],
-  );
+  // Rank/position updates keep this reference. Restoring a preview can change
+  // its shape while keeping the same ID, seed and archetype.
+  const structure = useMemo(() => generatePlant(plant.genome), [plant.genome]);
   const grown = !plant.animateGrowth;
   const growthClock = useGrowthClock(
     plant.genome.growthSpeed,

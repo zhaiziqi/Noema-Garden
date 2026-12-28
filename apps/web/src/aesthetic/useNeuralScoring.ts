@@ -12,6 +12,7 @@ import { putNeuralScore } from "../api/client";
 import { useGardenStore, type GardenPlant } from "../store/gardenStore";
 import { NEURAL_VERSION, scoreFrame } from "./neuralScorer";
 import { RIG_VERSION } from "./PortraitRig";
+import { pendingScores } from "./queue";
 
 /** Scores are only comparable within one model *and* one capture rig. */
 export const SCORER_TAG = `${NEURAL_VERSION}+${RIG_VERSION}`;
@@ -35,21 +36,15 @@ export function useNeuralScoring(plants: GardenPlant[]) {
   currentRef.current = current;
 
   const busy = useRef(false);
-  const unsupported = useRef(false);
-  const skipped = useRef<Set<number>>(new Set());
+  // Changing the skip list must invalidate pending even when no score was saved.
+  const [skipped, setSkipped] = useState<ReadonlySet<number> | null>(() => new Set());
   const scoredAny = useRef(false);
 
-  const pending = useMemo(
-    () =>
-      plants.filter(
-        (p) => p.neural?.version !== SCORER_TAG && !skipped.current.has(p.id),
-      ),
-    [plants],
-  );
+  const pending = useMemo(() => pendingScores(plants, SCORER_TAG, skipped), [plants, skipped]);
 
   // Pick up the next subject once the previous one is done.
   useEffect(() => {
-    if (unsupported.current || busy.current || current || pending.length === 0) return;
+    if (busy.current || current || pending.length === 0) return;
     const next = pending[0]!;
     const handle = window.setTimeout(() => {
       setCurrent(next);
@@ -74,7 +69,7 @@ export function useNeuralScoring(plants: GardenPlant[]) {
         const raw = await scoreFrame(rgba);
         if (raw === null) {
           // Assets absent — stop trying for this session.
-          unsupported.current = true;
+          setSkipped(null);
           return;
         }
         const record = await putNeuralScore(plant.id, raw, SCORER_TAG);
@@ -82,7 +77,7 @@ export function useNeuralScoring(plants: GardenPlant[]) {
         scoredAny.current = true;
       } catch (err) {
         console.warn(`[noema] could not score plant ${plant.id}`, err);
-        skipped.current.add(plant.id);
+        setSkipped((prev) => (prev ? new Set(prev).add(plant.id) : null));
       } finally {
         busy.current = false;
         setCurrent(null);
@@ -95,6 +90,6 @@ export function useNeuralScoring(plants: GardenPlant[]) {
     subject: current,
     token,
     onFrame,
-    remaining: pending.length,
+    isPending: (id: number) => pending.some((plant) => plant.id === id),
   };
 }

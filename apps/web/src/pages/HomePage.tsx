@@ -21,7 +21,7 @@ import {
 } from "../garden/formGloss";
 import { fetchLlmStatus } from "../api/client";
 import { PortraitRig } from "../aesthetic/PortraitRig";
-import { useNeuralScoring } from "../aesthetic/useNeuralScoring";
+import { SCORER_TAG, useNeuralScoring } from "../aesthetic/useNeuralScoring";
 import { gardenRadius, layoutLabel } from "../garden/layout";
 import { plantTimestamp } from "../plant/growth";
 import { useGardenStore } from "../store/gardenStore";
@@ -171,11 +171,13 @@ export function HomePage() {
   }
 
   const emptyGarden = hydrated && plants.length === 0 && !planting;
-  const interp = selected ? interpretationLabel(selected.source) : null;
-  const chips = selected ? pickTraitChips(selected.traits) : [];
-  const gloss = selected ? formGloss(selected.genome, selected.traits) : null;
+  const missingTraits = selected?.recovered_fields?.includes("traits");
+  const preview = selected?.recovered_fields?.includes("genome");
+  const interp = selected && !missingTraits ? interpretationLabel(selected.source) : null;
+  const chips = selected && !missingTraits ? pickTraitChips(selected.traits) : [];
+  const gloss = selected && !missingTraits && !preview ? formGloss(selected.genome, selected.traits) : null;
   const aesthetic = selected?.aesthetic ?? null;
-  const neural = selected?.neural ?? null;
+  const neural = selected?.neural?.version === SCORER_TAG ? selected.neural : null;
 
   const phaseHint =
     plantPhase === "reading"
@@ -243,6 +245,13 @@ export function HomePage() {
         <aside className="plant-inspect" aria-live="polite">
           <p className="plant-inspect__species">{selected.species}</p>
           <p className="plant-inspect__date">{formatPlantDate(selected.created_at)}</p>
+          {preview || missingTraits ? (
+            <p className="plant-inspect__gloss" role="status">
+              {missingTraits ? "情绪数据无法读取，暂用默认特征。" : ""}
+              {preview ? "原形态无法读取，暂用种子还原预览，不参与评分。" : ""}
+              原始记录已保留。
+            </p>
+          ) : null}
           {interp && interp.kind !== "interpreted" ? (
             <p
               className={`plant-inspect__badge plant-inspect__badge--${interp.kind}`}
@@ -298,12 +307,12 @@ export function HomePage() {
                   </>
                 ) : (
                   <span className="plant-aesthetic__waiting">
-                    {scoring.remaining > 0 ? "评分中…" : "未评分"}
+                    {scoring.isPending(selected.id) ? "评分中…" : "未评分"}
                   </span>
                 )}
               </div>
               <p className="plant-aesthetic__note">
-                形态来自基因组规则 · 视觉来自 CLIP 图像模型，按全园分布归一化
+                形态来自基因组规则 · 视觉分只与同版模型及拍摄设置的植物比较
               </p>
             </div>
           ) : null}

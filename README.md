@@ -51,6 +51,22 @@ the two detected model names.
   plant ID in one extra SQLite row, starting with the existing garden. Older
   plant records and positions stay intact. Refresh other tabs to see changes.
 
+## Older records and visual scores
+
+- If stored trait or genome JSON cannot be read, you can still open the garden
+  and read the original thought. Select the plant for details. Unreadable traits
+  use neutral values. An unreadable genome gets a temporary preview based on
+  the saved seed and available traits. The original JSON stays untouched.
+  The API lists the affected fields in `recovered_fields`.
+- A temporary shape is excluded from rankings and visual scoring. Once the
+  original shape is readable, refresh the garden to use it again.
+- Older, unknown layout names appear as unspecified. For readable shapes,
+  the garden recalculates incomplete form scores before ranking them.
+- Visual ranks compare plants scored by the same model and camera setup.
+  When either changes, the browser hides outdated scores while refreshing
+  them. A failed visual score is skipped for this page session. Reload the
+  page to retry after restoring the model files or the connection.
+
 ## Requirements
 
 - Node.js 20+

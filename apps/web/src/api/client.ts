@@ -55,6 +55,7 @@ export type PlantRecord = {
   position: { x: number; z: number };
   created_at: string;
   layout_mode?: "traits" | "semantic" | null;
+  recovered_fields?: ("traits" | "genome")[];
   source?: "ollama" | "fallback" | null;
   model?: string | null;
   message?: string | null;

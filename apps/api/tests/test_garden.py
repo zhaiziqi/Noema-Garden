@@ -23,7 +23,7 @@ from app.api import interpret, plants
 from app.database import session
 from app.garden.embeddings import embed_batch
 from app.garden.layout import MIN_DISTANCE, layout_garden, layout_with_modes, parse_embedding
-from app.genome.mapping import thought_to_seed
+from app.genome.mapping import thought_to_seed, traits_to_genome
 from app.models.plant import Plant
 from app.models.schemas import DEFAULT_TRAITS, InterpretResponse, PlantGenomeV1, SemanticTraits
 
@@ -121,6 +121,126 @@ class GardenApiTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
+
+    def test_missing_genome_is_a_preview_not_a_failed_save(self):
+        good = self.plant("still here")
+        # A legacy plant with the original database defaults lacks genome.seed.
+        with Session(self.engine) as db:
+            db.add(Plant(id=42, seed=83, thought="original", neural_raw=9, neural_version="old"))
+            db.commit()
+        new = self.plant("new")
+        rows = self.client.get("/plants").json()
+        self.assertEqual([r["id"] for r in rows], [good["id"], 42, new["id"]])
+        preview = rows[1]
+        self.assertEqual(preview["thought"], "original")
+        self.assertEqual(preview["recovered_fields"], ["genome"])
+        self.assertEqual(preview["genome"], traits_to_genome(DEFAULT_TRAITS, 83).model_dump())
+        self.assertIsNone(preview["neural"])
+        self.assertIsNone(preview["aesthetic"])
+        self.assertEqual(rows[0]["aesthetic"]["total"], 2)
+        self.assertEqual(self.client.get("/plants/42").json(), preview)
+        self.assertEqual(self.client.get(f"/plants/{good['id']}").json(), rows[0])
+        response = self.client.put("/plants/42/neural", json={"raw": 1, "version": "new"})
+        self.assertEqual(response.status_code, 409)
+        with Session(self.engine) as db:
+            row = db.get(Plant, 42)
+            self.assertEqual(row.genome, "{}")
+            self.assertIsNone(row.aesthetic_json)
+            self.assertEqual(row.neural_raw, 9)
+            self.assertEqual(db.query(Plant).count(), 3)
+
+    def test_broken_traits_and_cached_genome_do_not_block_relayout(self):
+        for thought in ("bad traits", "both damaged", "healthy"):
+            self.plant(thought)
+        with Session(self.engine) as db:
+            db.get(Plant, 1).traits = "not json"
+            broken = db.get(Plant, 2)
+            broken.traits = "not json"
+            broken.genome = '{"genome_version":99,"seed":1}'
+            original_cache = broken.aesthetic_json
+            db.commit()
+        self.plant("next")
+        rows = self.client.post("/plants/relayout").json()
+        self.assertEqual(rows, self.client.get("/plants").json())
+        self.assertEqual(rows[0]["recovered_fields"], ["traits"])
+        self.assertEqual(rows[0]["traits"], DEFAULT_TRAITS.model_dump())
+        self.assertEqual(rows[0]["aesthetic"]["total"], 3)
+        self.assertEqual(rows[1]["recovered_fields"], ["traits", "genome"])
+        self.assertIsNone(rows[1]["aesthetic"])
+        self.assertEqual(rows[2]["recovered_fields"], [])
+        with Session(self.engine) as db:
+            self.assertEqual(db.get(Plant, 1).traits, "not json")
+            self.assertEqual(db.get(Plant, 2).aesthetic_json, original_cache)
+            self.assertEqual(db.get(Plant, 2).genome, '{"genome_version":99,"seed":1}')
+
+    def test_visual_rank_and_normalization_are_isolated_by_scorer_version(self):
+        for i, raw in enumerate((5, 6, 100), start=1):
+            self.plant(f"sample {i}")
+            self.client.put(f"/plants/{i}/neural", json={
+                "raw": raw, "version": "old" if i == 3 else "current",
+            }).raise_for_status()
+        rows = self.client.get("/plants").json()
+        self.assertEqual(
+            [(p["neural"]["rank"], p["neural"]["total"], p["neural"]["score"]) for p in rows],
+            [(2, 2, 50), (1, 2, 50), (1, 1, 50)],
+        )
+        self.client.put("/plants/3/neural", json={"raw": 7, "version": "current"}).raise_for_status()
+        rows = self.client.get("/plants").json()
+        self.assertTrue(all(p["neural"]["total"] == 3 for p in rows))
+        self.assertGreater(rows[2]["neural"]["score"], rows[0]["neural"]["score"])
+
+    def test_unknown_layout_survives_reads_and_planting(self):
+        self.plant("old layout")
+        with Session(self.engine) as db:
+            db.get(Plant, 1).layout_mode = "legacy"
+            db.commit()
+        self.assertIsNone(self.client.get("/plants").json()[0]["layout_mode"])
+        self.assertIsNone(self.client.get("/plants/1").json()["layout_mode"])
+        self.plant("next")
+        with Session(self.engine) as db:
+            self.assertEqual(db.get(Plant, 1).layout_mode, "legacy")
+
+    def test_incomplete_form_score_is_recomputed_once(self):
+        expected = self.plant("partial score")["aesthetic"]
+        with Session(self.engine) as db:
+            cached = json.loads(db.get(Plant, 1).aesthetic_json)
+        facets = cached["facets"]
+        missing_value = {k: v for k, v in facets[0].items() if k != "value"}
+        for name, payload in {
+            "version only": {"version": cached["version"]},
+            "no score": {k: v for k, v in cached.items() if k != "score"},
+            "no facets": {"version": cached["version"], "score": 0},
+            "partial facets": {**cached, "facets": facets[1:]},
+            "missing value": {**cached, "facets": [missing_value, *facets[1:]]},
+            "duplicate key": {**cached, "facets": [facets[1], *facets[1:]]},
+        }.items():
+            with self.subTest(name=name):
+                with Session(self.engine) as db:
+                    row = db.get(Plant, 1)
+                    row.aesthetic_json = json.dumps(payload)
+                    row.aesthetic_score = 0
+                    db.commit()
+                with patch.object(plants, "score_genome", wraps=plants.score_genome) as score:
+                    self.assertEqual(self.client.get("/plants").json()[0]["aesthetic"], expected)
+                    self.assertEqual(self.client.get("/plants/1").json()["aesthetic"], expected)
+                    score.assert_called_once()
+                with Session(self.engine) as db:
+                    self.assertEqual(db.get(Plant, 1).aesthetic_score, expected["score"])
+
+    def test_complete_zero_form_score_is_cached(self):
+        self.plant("zero")
+        with Session(self.engine) as db:
+            row = db.get(Plant, 1)
+            cached = json.loads(row.aesthetic_json)
+            cached["score"] = 0
+            for facet in cached["facets"]:
+                facet["value"] = 0
+            row.aesthetic_json = json.dumps(cached)
+            row.aesthetic_score = 0
+            db.commit()
+        with patch.object(plants, "score_genome", wraps=plants.score_genome) as score:
+            self.assertEqual(self.client.get("/plants/1").json()["aesthetic"]["score"], 0)
+            score.assert_not_called()
 
     def test_deleted_id_cannot_target_a_new_plant(self):
         first = self.plant("before")

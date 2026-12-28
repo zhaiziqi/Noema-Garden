@@ -86,7 +86,9 @@ function mergeGardenRows(
       return normalize(row, { fresh: true });
     }
     const prev = byId.get(row.id);
-    if (!prev) return normalize(row);
+    if (!prev || prev.recovered_fields?.join() !== row.recovered_fields?.join()) {
+      return normalize(row);
+    }
     // Keep genome + growth clocks; only patch fields that move when the
     // garden changes — position from relayout, rank from a new neighbour.
     const samePos =
@@ -96,6 +98,7 @@ function mergeGardenRows(
       prev.aesthetic?.rank === row.aesthetic?.rank &&
       prev.aesthetic?.total === row.aesthetic?.total;
     const sameNeural =
+      prev.neural?.version === row.neural?.version &&
       prev.neural?.raw === row.neural?.raw &&
       prev.neural?.score === row.neural?.score &&
       prev.neural?.rank === row.neural?.rank &&

@@ -168,3 +168,44 @@ test("a pending save cannot be cancelled or interleaved with a deletion", async 
   assert.equal(useGardenStore.getState().plantPhase, "idle");
   assert.equal(useGardenStore.getState().plants.length, 1);
 });
+
+test("refresh picks up a new visual scorer even if its numeric score is unchanged", async (t) => {
+  const plant = savedPlant(1, 1);
+  plant.neural.version = "old";
+  t.mock.method(globalThis, "fetch", async () => Response.json([plant]));
+  useGardenStore.setState(useGardenStore.getInitialState(), true);
+  const garden = useGardenStore.getState();
+  await garden.loadGarden();
+  plant.neural.version = "current";
+  await garden.refreshGarden();
+  assert.equal(useGardenStore.getState().plants[0].neural.version, "current");
+});
+
+test("refresh replaces a recovered preview when the original shape becomes readable", async (t) => {
+  const plant = { ...savedPlant(1, 1), recovered_fields: ["genome"] };
+  t.mock.method(globalThis, "fetch", async () => Response.json([plant]));
+  useGardenStore.setState(useGardenStore.getInitialState(), true);
+  const garden = useGardenStore.getState();
+  await garden.loadGarden();
+  plant.recovered_fields = [];
+  plant.genome.height = 0.123;
+  await garden.refreshGarden();
+  const restored = useGardenStore.getState().plants[0];
+  assert.deepEqual(restored.recovered_fields, []);
+  assert.equal(restored.genome.height, 0.123);
+});
+
+test("visual scoring skips previews, current scores and failed requests", async () => {
+  const { pendingScores } = await vite.ssrLoadModule("/src/aesthetic/queue.ts");
+  const current = savedPlant(1, 5);
+  current.neural.version = "current";
+  const old = savedPlant(2, 5);
+  old.neural.version = "previous";
+  const preview = { ...savedPlant(3, 5), neural: null, recovered_fields: ["genome"] };
+  const failed = { ...savedPlant(4, 5), neural: null };
+  const validShape = { ...savedPlant(5, 5), neural: null, recovered_fields: ["traits"] };
+  const plants = [current, old, preview, failed, validShape];
+  const skipped = new Set([4]);
+  assert.deepEqual(pendingScores(plants, "current", skipped).map((p) => p.id), [2, 5]);
+  assert.deepEqual(pendingScores(plants, "current", null), []);
+});

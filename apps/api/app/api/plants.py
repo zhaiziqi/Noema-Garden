@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
+from collections import defaultdict
 from datetime import timezone
 from typing import Generator, Literal
 
@@ -13,14 +14,16 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from app.aesthetic.scorer import SCORER_VERSION, score_genome
+from app.aesthetic.scorer import FACET_WEIGHTS, SCORER_VERSION, score_genome
 from app.database.session import SessionLocal
 from app.garden.embeddings import embed_batch, resolve_embed_model
 from app.garden.layout import dump_embedding, layout_with_modes, parse_embedding
 from app.garden.species import species_name
+from app.genome.mapping import traits_to_genome
 from app.llm.interpreter import interpret_thought
 from app.models.plant import Plant, PlantSequence
 from app.models.schemas import (
+    DEFAULT_TRAITS,
     AestheticScore,
     InterpretResponse,
     NeuralAesthetic,
@@ -50,6 +53,25 @@ def _row_source(row: Plant) -> Literal["ollama", "fallback"] | None:
     return None
 
 
+def _layout_mode(row: Plant) -> Literal["traits", "semantic"] | None:
+    mode = row.layout_mode
+    return mode if mode in ("traits", "semantic") else None
+
+
+def _traits(row: Plant) -> SemanticTraits | None:
+    try:
+        return SemanticTraits.model_validate_json(row.traits)
+    except ValidationError:
+        return None
+
+
+def _genome(row: Plant) -> PlantGenomeV1 | None:
+    try:
+        return PlantGenomeV1.model_validate_json(row.genome)
+    except ValidationError:
+        return None
+
+
 def _row_to_record(
     row: Plant,
     *,
@@ -57,9 +79,17 @@ def _row_to_record(
     aesthetic: AestheticScore | None = None,
     neural: NeuralAesthetic | None = None,
 ) -> PlantRecord:
-    traits = SemanticTraits.model_validate_json(row.traits)
-    genome = PlantGenomeV1.model_validate_json(row.genome)
+    traits = _traits(row)
+    genome = _genome(row)
+    recovered: list[Literal["traits", "genome"]] = []
+    if traits is None:
+        traits = DEFAULT_TRAITS
+        recovered.append("traits")
+    if genome is None:
+        genome = traits_to_genome(traits, row.seed)
+        recovered.append("genome")
     return PlantRecord(
+        recovered_fields=recovered,
         id=row.id,
         thought=row.thought,
         traits=traits,
@@ -71,7 +101,7 @@ def _row_to_record(
         created_at=(
             row.created_at if row.created_at.tzinfo else row.created_at.replace(tzinfo=timezone.utc)
         ),
-        layout_mode=row.layout_mode,
+        layout_mode=_layout_mode(row),
         source=_row_source(row),
         model=getattr(row, "model", None),
         message=message,
@@ -81,7 +111,7 @@ def _row_to_record(
 
 
 def _cached_aesthetic(row: Plant) -> AestheticScore | None:
-    """Stored score, or None when absent or produced by an older scorer."""
+    """Reuse only a complete score from the current scorer."""
     raw = getattr(row, "aesthetic_json", None)
     if not raw:
         return None
@@ -89,18 +119,26 @@ def _cached_aesthetic(row: Plant) -> AestheticScore | None:
         parsed = AestheticScore.model_validate_json(raw)
     except ValidationError:
         return None
-    return parsed if parsed.version == SCORER_VERSION else None
+    if parsed.version != SCORER_VERSION or len(parsed.facets) != len(FACET_WEIGHTS):
+        return None
+    if {facet.key for facet in parsed.facets} != FACET_WEIGHTS.keys():
+        return None
+    return parsed
 
 
-def _score_all(db: Session) -> tuple[list[Plant], dict[int, AestheticScore]]:
-    """Every plant with its score and its rank in the garden, backfilling as needed."""
+def _score_all(
+    db: Session,
+) -> tuple[list[Plant], dict[int, AestheticScore], dict[int, NeuralAesthetic]]:
+    """Keep previews visible, but exclude their temporary shapes from scoring."""
     rows = db.query(Plant).order_by(Plant.created_at.asc(), Plant.id.asc()).all()
     scores: dict[int, AestheticScore] = {}
     stale = False
     for row in rows:
+        genome = _genome(row)
+        if genome is None:
+            continue
         scored = _cached_aesthetic(row)
         if scored is None:
-            genome = PlantGenomeV1.model_validate_json(row.genome)
             scored = score_genome(genome)
             row.aesthetic_score = scored.score
             # Rank depends on the garden, so it is never persisted.
@@ -112,38 +150,38 @@ def _score_all(db: Session) -> tuple[list[Plant], dict[int, AestheticScore]]:
     if stale:
         db.commit()
 
-    total = len(rows)
+    total = len(scores)
     ordered = sorted(scores.items(), key=lambda kv: (-kv[1].score, kv[0]))
     for index, (plant_id, scored) in enumerate(ordered):
         scored.rank = index + 1
         scored.total = total
         scored.percentile = round(100.0 * (total - index) / total, 1)
-    return rows, scores
+    return rows, scores, _neural_all([row for row in rows if row.id in scores])
 
 
 def _neural_all(rows: list[Plant]) -> dict[int, NeuralAesthetic]:
-    """Normalise raw CLIP+LAION scores against the garden they live in.
+    """A change to either the model or capture rig starts a new comparison group."""
+    groups: dict[str, list[tuple[int, float]]] = defaultdict(list)
+    for row in rows:
+        raw = row.neural_raw
+        if isinstance(raw, (int, float)) and -100 <= raw <= 100:
+            groups[row.neural_version or "unknown"].append((row.id, raw))
 
-    The raw values sit in a narrow band — the head was trained on photographs
-    and these are dark procedural renders — so an absolute number says very
-    little. A z-score against the other plants does.
-    """
-    scored = [
-        (row.id, float(row.neural_raw), str(row.neural_version or "unknown"))
-        for row in rows
-        if getattr(row, "neural_raw", None) is not None
-    ]
-    if not scored:
-        return {}
+    out: dict[int, NeuralAesthetic] = {}
+    for version, scored in groups.items():
+        out.update(_rank_neural(version, scored))
+    return out
 
+
+def _rank_neural(version: str, scored: list[tuple[int, float]]) -> dict[int, NeuralAesthetic]:
     total = len(scored)
-    raws = [raw for _, raw, _ in scored]
+    raws = [raw for _, raw in scored]
     mean = sum(raws) / total
     variance = sum((raw - mean) ** 2 for raw in raws) / total
     stdev = math.sqrt(variance)
 
     out: dict[int, NeuralAesthetic] = {}
-    for plant_id, raw, version in scored:
+    for plant_id, raw in scored:
         if total < 3 or stdev < 1e-6:
             display = 50.0
         else:
@@ -155,7 +193,7 @@ def _neural_all(rows: list[Plant]) -> dict[int, NeuralAesthetic]:
         )
 
     ordered = sorted(scored, key=lambda item: (-item[1], item[0]))
-    for index, (plant_id, _, _) in enumerate(ordered):
+    for index, (plant_id, _) in enumerate(ordered):
         entry = out[plant_id]
         entry.rank = index + 1
         entry.total = total
@@ -224,7 +262,7 @@ def _place_plants(
         db.add(new_plant)
     items: list[tuple[int, SemanticTraits, list[float] | None]] = []
     for row in rows:
-        traits = SemanticTraits.model_validate_json(row.traits)
+        traits = _traits(row) or DEFAULT_TRAITS
         emb = parse_embedding(getattr(row, "embedding_json", None))
         items.append((row.seed, traits, emb))
     positions = layout_with_modes(items, [row.embedding_model for row in rows], fixed=fixed)
@@ -233,7 +271,7 @@ def _place_plants(
             row.position_x = x
             row.position_z = z
             row.layout_mode = mode
-        elif row.layout_mode is not None:
+        elif _layout_mode(row) is not None:
             # A previous singleton may now anchor a semantic group.
             row.layout_mode = mode
     db.commit()
@@ -241,8 +279,7 @@ def _place_plants(
 
 @router.get("/plants", response_model=list[PlantRecord])
 def list_plants(db: Session = Depends(get_db)) -> list[PlantRecord]:
-    rows, scores = _score_all(db)
-    neural = _neural_all(rows)
+    rows, scores, neural = _score_all(db)
     return [
         _row_to_record(row, aesthetic=scores.get(row.id), neural=neural.get(row.id))
         for row in rows
@@ -291,8 +328,7 @@ def get_plant(plant_id: int, db: Session = Depends(get_db)) -> PlantRecord:
     row = db.get(Plant, plant_id)
     if row is None:
         raise HTTPException(status_code=404, detail="plant not found")
-    rows, scores = _score_all(db)
-    neural = _neural_all(rows)
+    _, scores, neural = _score_all(db)
     return _row_to_record(row, aesthetic=scores.get(row.id), neural=neural.get(row.id))
 
 
@@ -307,13 +343,14 @@ def set_neural_score(
     row = db.get(Plant, plant_id)
     if row is None:
         raise HTTPException(status_code=404, detail="plant not found")
+    if _genome(row) is None:
+        raise HTTPException(status_code=409, detail="Temporary plant previews cannot be scored")
     row.neural_raw = body.raw
     row.neural_version = body.version
     db.commit()
     db.refresh(row)
 
-    rows, scores = _score_all(db)
-    neural = _neural_all(rows)
+    _, scores, neural = _score_all(db)
     return _row_to_record(row, aesthetic=scores.get(row.id), neural=neural.get(row.id))
 
 
@@ -369,12 +406,12 @@ async def plant_thought(
         aesthetic_json=scored.model_dump_json(exclude={"rank", "total", "percentile"}),
     )
     _place_plants(db, row)
-    rows, scores = _score_all(db)
+    _, scores, neural = _score_all(db)
     return _row_to_record(
         row,
         message=interpreted.message,
         aesthetic=scores.get(row.id),
-        neural=_neural_all(rows).get(row.id),
+        neural=neural.get(row.id),
     )
 
 

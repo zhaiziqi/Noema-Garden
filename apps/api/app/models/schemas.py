@@ -96,13 +96,13 @@ class PlantPosition(BaseModel):
 class AestheticFacet(BaseModel):
     key: str
     label: str
-    value: float = Field(0.0, ge=0.0, le=1.0)
+    value: float = Field(ge=0.0, le=1.0)
 
 
 class AestheticScore(BaseModel):
-    score: float = Field(0.0, ge=0.0, le=100.0)
+    score: float = Field(ge=0.0, le=100.0)
     version: str
-    facets: list[AestheticFacet] = Field(default_factory=list)
+    facets: list[AestheticFacet]
     # Filled per request against the whole garden, not persisted.
     rank: int | None = None
     total: int | None = None
@@ -136,6 +136,8 @@ class PlantRecord(BaseModel):
     position: PlantPosition
     created_at: datetime
     layout_mode: Literal["traits", "semantic"] | None = None
+    # Derived for display only. The stored JSON is never replaced by a preview.
+    recovered_fields: list[Literal["traits", "genome"]] = Field(default_factory=list)
     source: Literal["ollama", "fallback"] | None = None
     model: str | None = None
     message: str | None = None
